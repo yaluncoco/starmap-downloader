@@ -1,0 +1,38 @@
+/* Results should leave room for actual rows, even with monthly coverage controls. */
+.workspace{overflow-y:auto;scrollbar-width:auto}
+/* Keep drawing tools, the footprint legend and the bottom badges apart. */
+.workspace>.map-panel{min-height:360px;flex:1 0 360px}
+.map-bottom-left{pointer-events:none}
+.workspace:not(.map-expanded)>#scenesPanel{height:var(--scenes-height,clamp(480px,62vh,700px));min-height:460px;max-height:none}
+.scene-list-resize{height:16px;flex:none;border:0;border-bottom:1px solid #e0e9e4;background:#f7faf8;cursor:ns-resize;touch-action:none;display:grid;place-items:center;color:#5c7f71}
+.scene-list-resize::after{content:"";width:64px;height:4px;border-top:1px solid #8da99c;border-bottom:1px solid #8da99c}
+.scene-list-resize:focus-visible{outline:2px solid var(--green);outline-offset:-2px}
+.scene-selection-actions{flex-wrap:wrap;justify-content:flex-end;gap:10px}
+#expandScenes{border:1px solid #b5d5c5;border-radius:6px;padding:7px 11px;font-size:12px;color:#246c52;background:#f4fbf7;white-space:nowrap}
+.scene-browser-tools{display:flex;flex:none;align-items:center;gap:12px;padding:9px 16px;border-bottom:1px solid #e3ebe7;flex-wrap:wrap}
+.scene-browser-tools input[type=search]{width:250px;max-width:100%;height:32px;font-size:12px;margin:0}
+.scene-browser-tools label{display:flex;gap:6px;align-items:center;font-size:12px;margin:0;white-space:nowrap}
+.scene-browser-tools input[type=checkbox]{width:16px;height:16px;margin:0}
+.scene-browser-tools>span{margin-left:auto;font-size:12px;color:#527363;white-space:nowrap}
+.scenes-panel .scenes-table-wrap{min-height:180px;overflow:auto;scrollbar-width:auto;scrollbar-color:#8fae9f #eef4f0;scrollbar-gutter:stable;overscroll-behavior:contain}
+.scenes-table-wrap::-webkit-scrollbar{width:14px;height:14px}
+.scenes-table-wrap::-webkit-scrollbar-track{background:#eef4f0}
+.scenes-table-wrap::-webkit-scrollbar-thumb{background:#8fae9f;border:3px solid #eef4f0;border-radius:10px}
+.scenes-table-wrap .scenes-table{min-width:650px}
+.scenes-table-wrap thead{position:sticky;top:0;z-index:2;background:#f2f7f4;box-shadow:0 1px #d9e5de}
+.scenes-table-wrap .scenes-table th{font-size:12px;color:#4d6f61;padding-top:10px;padding-bottom:10px}
+.scenes-table-wrap .scenes-table td{font-size:12px;padding-top:12px;padding-bottom:12px}
+.scenes-table-wrap input[type=checkbox]{width:18px;height:18px;cursor:pointer}
+.scene-filter-empty{margin:0;padding:18px;text-align:center;color:#678675;font-size:12px;background:#f7faf8}
+.scenes-panel .coverage-dates{max-height:38px;overflow-y:auto;scrollbar-width:auto}
+.scenes-panel .coverage-block-list{max-height:120px}
+.scenes-panel .download-footer{flex:none}
+.workspace.list-expanded>.map-panel,.workspace.list-expanded>.resume-downloads,.workspace.list-expanded .scene-list-resize{display:none}
+.workspace.list-expanded:not(.map-expanded)>#scenesPanel{flex:1 0 460px;height:auto;min-height:460px;max-height:none}
+.workspace.list-expanded .scenes-table-wrap{min-height:240px}
+.workspace.list-expanded .coverage-dates,.workspace.list-expanded #coverageNote{display:none}
+.workspace.list-expanded .monthly-results{display:flex;align-items:center;gap:14px}
+.workspace.list-expanded .monthly-results-heading{margin:0;flex:1;flex-wrap:wrap;gap:6px}
+.workspace.list-expanded .monthly-result-tabs{max-width:50%;padding-bottom:0}
+.workspace.map-expanded>.map-panel{min-height:400px}
+@media(max-width:1200px){.scene-browser-tools{gap:8px;padding:7px 12px}.scene-browser-tools input[type=search]{width:200px}.scenes-heading{gap:8px}}

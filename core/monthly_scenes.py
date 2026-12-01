@@ -109,6 +109,7 @@ def _product_id(scene):
 
 def _raw_options(options, *, export=False):
     return {**options, "mode": "research", "bands": list(options["bands"]),
+            **({"compact_intermediate": True} if options.get("storage_mode") == "compact" else {}),
             "output_bands": list(options["bands"]), "count": len(options["bands"]),
             "dtype": "float32", "nodata": NODATA, "layout": "series" if export else "mosaic",
             "mask_clouds": False if export else options["mask_clouds"],
@@ -150,6 +151,7 @@ def build_monthly_scene_plan(geometry, scenes, options, *, cancel=None):
     city = build_plan(geometry, options, 1, tile_size=1024, cancel=cancel)
     source_plans, extents = [], []
     source_bytes, source_unknown, pu = 0, False, 0.0
+    source_storage, transfer_bytes, source_scratch = 0, 0, 0
     raw_options = _raw_options(options, export=True)
     for scene in rows:
         check_cancel(cancel)
@@ -169,10 +171,20 @@ def build_monthly_scene_plan(geometry, scenes, options, *, cancel=None):
         source_plans.append(planned)
         if isinstance(planned, tuple):
             source_bytes += planned[0]["bytes_per_scene"]
+            source_storage += planned[0]["bytes_per_scene"]
+            transfer_bytes += sum(tile.width * tile.height for tile in planned[1] if tile.intersects) * (len(options["bands"]) + 2) * 4
+            source_scratch = max(source_scratch, planned[0]["bytes_per_scene"])
             pu += planned[0]["estimated_pu"]
+        elif options["profile"] == ZIP:
+            source_bytes += planned["native_source_bytes"]
+            source_storage += planned["native_source_bytes"]
+            transfer_bytes += planned["native_source_bytes"]
+            source_unknown |= planned.get("native_size_unknown", True)
         else:
-            source_bytes += (planned.get("estimated_bytes") or 0) if options["profile"] == ZIP else sum(
-                target.get("bytes") or 0 for target in planned["targets"])
+            size = sum(target.get("bytes") or 0 for target in planned["targets"])
+            source_bytes += size
+            source_storage += size
+            transfer_bytes += size
             source_unknown |= any(not target.get("bytes") for target in planned["targets"])
     whole_options = _raw_options(options)
     whole_estimate = build_plan(unary_union(extents), whole_options, 1, tile_size=1024,
@@ -208,6 +220,23 @@ def build_monthly_scene_plan(geometry, scenes, options, *, cancel=None):
                         ["cdse-s3"] if options["profile"] == NATIVE else
                         ["sentinel-hub"] if options["profile"] == "s2-process" else [],
             "source_note": "先下载本月全部已选整景；再只读本地文件拼接；最后按原始完整研究区裁剪。"}
+    if options.get("storage_mode") in ("compact", "full"):
+        plan.update(native_source_bytes=transfer_bytes, source_storage_bytes=source_storage)
+    if options.get("storage_mode") == "compact":
+        # Process responses carry spectra+SCL+index, not two research rasters.
+        # Only one scene's download cache is live at a time. Local mosaicking
+        # reads the verified sources directly instead of saving them a second time.
+        native_work = 0
+        if options["profile"] == ZIP:
+            for scene in rows:
+                native_grid = build_plan(footprint(scene), {**raw_options, "resolution": 10}, 1, epsg=city[0]["epsg"], cancel=cancel)[0]
+                native_work += native_grid["width"] * native_grid["height"] * (2 * len(options["bands"]) + 1)
+        retained = source_storage + native_work + whole_estimate["bytes_per_scene"] + city[0]["bytes_per_scene"]
+        plan.update(native_source_bytes=transfer_bytes, source_storage_bytes=source_storage,
+                    local_working_bytes=native_work, download_scratch_bytes=source_scratch,
+                    retained_bytes=retained, storage_mode="compact",
+                    staging_required_bytes=math.ceil(max(retained, source_storage + source_scratch) * 1.1 + 128 * 1024**2),
+                    storage_note="中间成果仅保存一份未掩膜光谱、SCL 和来源图；最终研究包保留掩膜影像及未掩膜备份。无损压缩，保留原有精度。")
     return plan, {"rows": rows, "source_plans": source_plans, "city": city,
                   "whole_options": whole_options, "export_options": raw_options}
 
@@ -216,6 +245,7 @@ class _LocalSceneReader:
     """Only opens already downloaded files; it has no HTTP client or fetch fallback."""
     def __init__(self, records, options, plan, cancel):
         self.records, self.options, self.plan, self.cancel = records, options, plan, cancel
+        self.local_inputs = options.get("storage_mode") == "compact"
         self.opened = OrderedDict()
         self.versions = {}
         self.evidence = {key: record.get("metadata", {}) | {"manifest": record["result"]["manifest"],
@@ -328,8 +358,9 @@ class _MonthMosaicReader:
     """Clip the completed local month; never re-read an original scene or reproject."""
     def __init__(self, result, plan, records, cancel):
         self.result, self.plan, self.cancel = result, plan, cancel
+        self.local_inputs = result["plan"]["options"].get("storage_mode") == "compact"
         target = Path(result["files"][0]["path"])
-        paths = bundle_paths(target)
+        paths = {"analysis": target, **{role: Path(path) for role, path in result["files"][0]["bundle"].items()}}
         self.stack = ExitStack()
         try:
             self.datasets = {role: self.stack.enter_context(rasterio.open(paths[role]))
@@ -438,8 +469,17 @@ def download_monthly_scenes(geometry, scenes, options, output_dir, *, auth=None,
 
     _write_json(manifest, document)
     def receive_sources():
-        if shutil.disk_usage(folder).free < plan["staging_required_bytes"]:
-            raise UserError(f"整景、整月拼接与裁剪的输出及临时空间预计至少需要 {plan['staging_required_bytes'] / 1024**3:.1f} GB。请选择空间足够的输出目录。")
+        # Existing verified source products are checked by their downloaders;
+        # don't reserve their size a second time when continuing a task.
+        present = 0
+        if plan.get("storage_mode") == "compact":
+            for file in folder.rglob("*"):
+                check_cancel(cancel)
+                if file.is_file() and file.suffix.lower() in (".tif", ".zip", ".jp2"):
+                    present += file.stat().st_size
+        required = max(128 * 1024**2, plan["staging_required_bytes"] - present)
+        if shutil.disk_usage(folder).free < required:
+            raise UserError(f"整景、整月拼接与裁剪预计还需约 {required / 1024**3:.1f} GiB 可用空间。请选择空间足够的输出目录，或选择精简中间文件。")
         start(0)
         zip_workers = min(zip_download_options(options)["download_workers"], len(rows)) if options["profile"] == ZIP else 1
         zip_meter = ProductProgress([scene["title"] for scene in rows], report, folder=str(folder), workers=zip_workers)

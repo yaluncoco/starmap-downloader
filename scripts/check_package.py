@@ -63,6 +63,11 @@ def check_executable(executable, *, set_output=None, require_output=None, requir
                 assert 'id="zipProcessing"' in home.text and 'id="installUpdate"' in home.text
                 app_script = session.get(origin + "/app.js", timeout=3).text
                 assert 'profile:"s2-cdse-zip"' in app_script and 'api("install-update"' in app_script
+                if tuple(map(int, version.split("."))) >= (1, 12, 0):
+                    for identifier in ("expandScenes", "sceneListResize", "sceneFilter", "selectedScenesOnly", "storageMode"):
+                        assert f'id="{identifier}"' in home.text
+                    for resource in ("scene-browser.js", "scene-browser.css"):
+                        session.get(origin + "/" + resource, timeout=3).raise_for_status()
                 if tuple(map(int, version.split("."))) >= (1, 10, 0):
                     for identifier in ("zipEngine", "zipWorkers", "zipBrowser", "jobProductQueue"):
                         assert f'id="{identifier}"' in home.text

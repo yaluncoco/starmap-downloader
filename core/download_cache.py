@@ -181,9 +181,12 @@ class RangeCache:
 
 class ArrayCache:
     """A complete block is reused only after every array and its provenance receipt validate."""
-    def __init__(self, root, identity, specs):
+    def __init__(self, root, identity, specs, *, derived_analysis=None, enabled=True):
         self.root = Path(root) / "blocks" / fingerprint(identity)
         self.identity, self.specs = identity, specs
+        self.enabled = enabled
+        self.derived_analysis = derived_analysis
+        self.stored_specs = {k: v for k, v in specs.items() if not (derived_analysis and k == "analysis")}
         self.reused = 0
 
     def _paths(self, key):
@@ -192,6 +195,8 @@ class ArrayCache:
 
     def load(self, key, shape, cancel=None):
         check_cancel(cancel)
+        if not self.enabled:
+            return None
         path, receipt = self._paths(key)
         try:
             if receipt.stat().st_size > 16 * 1024**2:
@@ -203,18 +208,24 @@ class ArrayCache:
             if path.stat().st_size != meta["size"] or sha256_file(path, cancel) != meta["sha256"]:
                 return None
             with zipfile.ZipFile(path) as zipped:
-                if set(zipped.namelist()) != {name + ".npy" for name in self.specs}:
+                if set(zipped.namelist()) != {name + ".npy" for name in self.stored_specs}:
                     return None
-                for name, spec in self.specs.items():
+                for name, spec in self.stored_specs.items():
                     if zipped.getinfo(name + ".npy").file_size > spec["count"] * shape[0] * shape[1] * np.dtype(spec["dtype"]).itemsize + 4096:
                         return None
             with np.load(path, allow_pickle=False) as archive:
-                if set(archive.files) != set(self.specs):
+                if set(archive.files) != set(self.stored_specs):
                     return None
                 arrays = {name: archive[name] for name in archive.files}
-            for name, spec in self.specs.items():
+            for name, spec in self.stored_specs.items():
                 array = arrays[name]
                 if array.shape != (spec["count"], *shape) or array.dtype != np.dtype(spec["dtype"]):
+                    return None
+            if self.derived_analysis:
+                from .research_bundle import make_block
+                arrays, counts = make_block(arrays["unmasked"], arrays["scl"][0], arrays["source"][0],
+                                            np.ones(shape, dtype=bool), self.derived_analysis)
+                if counts != meta["detail"].get("counts"):
                     return None
             self.reused += 1
             return arrays, meta["detail"]
@@ -223,6 +234,8 @@ class ArrayCache:
 
     def save(self, key, arrays, detail, cancel=None):
         check_cancel(cancel)
+        if not self.enabled:
+            return
         path, receipt = self._paths(key)
         self.root.mkdir(parents=True, exist_ok=True)
         temporary = None
@@ -232,6 +245,8 @@ class ArrayCache:
                 # Low compression avoids repeating expensive GeoTIFF encoding while saving disk space.
                 with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
                     for name, array in arrays.items():
+                        if self.derived_analysis and name == "analysis":
+                            continue
                         check_cancel(cancel)
                         buffer = io.BytesIO()
                         np.save(buffer, array, allow_pickle=False)

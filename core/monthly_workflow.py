@@ -5,6 +5,7 @@ import copy
 import datetime as dt
 import hashlib
 import json
+import math
 import re
 import threading
 import time
@@ -242,8 +243,12 @@ class MonthlyWorkflow:
                 requirements.update(compact["requires"])
                 preview.update(plan=compact, estimated_bytes=(plan.get("estimated_bytes") or 0) if archive_only else plan["bytes_per_scene"],
                                native_source_bytes=plan.get("native_source_bytes", 0),
+                               native_size_unknown=plan.get("native_size_unknown", archive_only and not plan.get("estimated_bytes")),
                                whole_mosaic_bytes=plan.get("whole_mosaic_bytes", 0),
                                staging_required_bytes=plan.get("staging_required_bytes", 0), options=options)
+                for key in ("storage_mode", "storage_note", "source_storage_bytes", "local_working_bytes", "download_scratch_bytes", "retained_bytes"):
+                    if key in plan:
+                        preview[key] = plan[key]
             selected.append(frozen)
             previews.append(preview)
         if not any(row["scenes"] for row in selected):
@@ -276,6 +281,7 @@ class MonthlyWorkflow:
                 "output_count": sum(bool(group["scenes"]) for group in selected), "requires": sorted(requirements),
                 "estimated_bytes": sum(row.get("estimated_bytes", 0) for row in previews),
                 "native_source_bytes": sum(row.get("native_source_bytes", 0) for row in previews),
+                "native_size_unknown": any(row.get("native_size_unknown", False) for row in previews),
                 "whole_mosaic_bytes": sum(row.get("whole_mosaic_bytes", 0) for row in previews),
                 "staging_required_bytes": sum(row.get("staging_required_bytes", 0) for row in previews),
                 "pipeline": "download-zip" if archive_only else "download-scenes-mosaic-clip",
@@ -288,6 +294,14 @@ class MonthlyWorkflow:
                 "folder_name": f"{label}_月度_{state['start_month']}_{state['end_month']}_{storage_id}",
                 "time_note": ("先下载全部已选月份的完整 SAFE ZIP；下载并发跨月份衔接，每月分别保存。产品版本和文件名与网页一致。"
                               if archive_only else "先下载全部已选月份的整景；全部下载结束后，再按 UTC 月份只读本地文件拼接、裁剪完整边界；只使用各月自己的产品。")}
+        active_previews = [row for row in previews if row.get("plan")]
+        if active_previews and all(row.get("storage_mode") == "compact" for row in active_previews):
+            retained = sum(row["retained_bytes"] for row in active_previews)
+            downloaded = sum(row["source_storage_bytes"] for row in active_previews)
+            scratch = max(row["download_scratch_bytes"] for row in active_previews)
+            plan.update(storage_mode="compact", source_storage_bytes=downloaded, retained_bytes=retained,
+                        storage_note=active_previews[0]["storage_note"],
+                        staging_required_bytes=math.ceil(max(retained, downloaded + scratch) * 1.1 + 128 * 1024**2))
         check_cancel(cancel)
         with self.service.lock:
             if not self.state or self.state["id"] != state["id"]:

@@ -51,7 +51,11 @@ def normalize_options(value):
     fill_gaps = value.get("fill_gaps", True)
     if not isinstance(fill_gaps, bool):
         raise UserError("拼接补齐选项无效。")
-    return {**spec, "mode": mode, "resolution": resolution, "max_cloud": max_cloud,
+    storage = value.get("storage_mode")
+    if storage is not None and storage not in ("compact", "full"):
+        raise UserError("请选择精简中间文件或完整中间研究包。")
+    return {**spec, **({"storage_mode": storage} if storage is not None else {}),
+            "mode": mode, "resolution": resolution, "max_cloud": max_cloud,
             "mask_clouds": bool(value.get("mask_clouds", True)), "count": len(spec["output_bands"]),
             "layout": layout, "priority": priority_option(value), "fill_gaps": fill_gaps}
 
@@ -118,7 +122,9 @@ def build_plan(geometry, options, scene_count=1, tile_size=2048, *, cancel=None,
     bytes_per_sample = 1 if options["dtype"] == "uint8" else 4
     bytes_per_pixel = bytes_per_sample * options["count"]
     if research:
-        bytes_per_pixel = bytes_per_pixel * 2 + 1 + 2  # Main + unmasked + uint8 SCL + uint16 source.
+        # Intermediate products need one raw spectrum; the final research bundle
+        # still contains both the masked analysis and the unmasked backup.
+        bytes_per_pixel = bytes_per_pixel * (1 if options.get("compact_intermediate") else 2) + 1 + 2
     # Do not reuse files produced under an older grid, mask or source-selection contract.
     signature = {"grid_version": 5, "geometry": mapping(normalize(geometry)), "options": options}
     default_epsg = (32600 if center.y >= 0 else 32700) + max(1, min(60, int((center.x + 180) // 6) + 1))

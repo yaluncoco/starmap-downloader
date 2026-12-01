@@ -29,8 +29,8 @@ def transfer_options(options):
     return {**options, "count": options["count"] + 2} if is_research(options) else options
 
 
-def bundle_paths(target):
-    return {"analysis": target, "unmasked": target.with_name(target.stem + ".unmasked.tif"),
+def bundle_paths(target, options=None):
+    return {"analysis": target, "unmasked": target if (options or {}).get("compact_intermediate") else target.with_name(target.stem + ".unmasked.tif"),
             "scl": target.with_name(target.stem + ".scl.tif"),
             "source": target.with_name(target.stem + ".source.tif"),
             "sources": target.with_name(target.stem + ".sources.json")}
@@ -134,10 +134,13 @@ def _source_table(document, plan, identity):
 
 def checked_bundle(target, receipt, plan, transform, identity, cancel=None):
     """A matching main TIFF alone never establishes a complete research package."""
-    paths, specs = bundle_paths(target), output_specs(plan["options"])
+    paths, specs = bundle_paths(target, plan["options"]), output_specs(plan["options"])
+    compact = bool(plan["options"].get("compact_intermediate"))
     try:
         bundle = receipt["bundle"]
         if not isinstance(bundle, dict) or bundle.get("schema") != SCHEMA:
+            raise ValueError
+        if (bundle.get("storage") == "single-unmasked") != compact:
             raise ValueError
         for role in ("unmasked", "scl", "source", "sources"):
             check_cancel(cancel)
@@ -150,6 +153,8 @@ def checked_bundle(target, receipt, plan, transform, identity, cancel=None):
         if receipt["unmasked_valid_pixels"] != bundle["unmasked"]["valid_pixels"] or receipt["unmasked_valid_pixels"] <= 0:
             raise ValueError
         for role, spec in specs.items():
+            if compact and role == "analysis":
+                continue
             with rasterio.open(paths[role]) as ds:
                 if not _grid_matches(ds, plan, transform, spec, identity, role):
                     raise ValueError
@@ -162,7 +167,8 @@ def checked_bundle(target, receipt, plan, transform, identity, cancel=None):
 class ResearchBundle:
     def __init__(self, target, plan, transform, identity):
         self.target, self.plan, self.transform, self.identity = target, plan, transform, identity
-        self.paths = bundle_paths(target)
+        self.compact = bool(plan["options"].get("compact_intermediate"))
+        self.paths = bundle_paths(target, plan["options"])
         uid = uuid4().hex[:12]
         self.partials = {role: path.with_name("." + path.stem + "." + uid + ".partial" + path.suffix)
                          for role, path in self.paths.items()}
@@ -172,20 +178,23 @@ class ResearchBundle:
 
     def open(self, stack):
         for role, spec in self.specs.items():
+            if self.compact and role == "analysis":
+                continue
             ds = stack.enter_context(rasterio.open(self.partials[role], "w", driver="GTiff", width=self.plan["width"],
                                                   height=self.plan["height"], count=spec["count"], dtype=spec["dtype"],
                                                   crs=f"EPSG:{self.plan['epsg']}", transform=self.transform, nodata=spec["nodata"],
                                                   compress="DEFLATE", predictor=3 if spec["dtype"] == "float32" else 2,
-                                                  tiled=True, blockxsize=512, blockysize=512, BIGTIFF="IF_SAFER"))
+                                                  interleave="band", tiled=True, blockxsize=512, blockysize=512, BIGTIFF="IF_SAFER"))
             ds.descriptions = tuple(spec["output_bands"])
             for band in ds.indexes:
                 ds.set_band_unit(band, "1")
             self.writers[role] = ds
-        return self.writers["analysis"]
+        return self.writers["unmasked" if self.compact else "analysis"]
 
     def write(self, blocks, counts, window):
         for role, writer in self.writers.items():
             writer.write(blocks[role], window=window)
+        for role in self.specs:
             self.counts[role] += counts[role]
 
     def tag(self, common):
@@ -205,11 +214,12 @@ class ResearchBundle:
         allowed = _source_table(source_data, self.plan, self.identity)
         totals = dict.fromkeys(self.specs, 0)
         with ExitStack() as stack:
-            readers = {role: stack.enter_context(rasterio.open(self.partials[role])) for role in self.specs}
+            readers = {role: stack.enter_context(rasterio.open(self.partials[role])) for role in self.specs
+                       if not (self.compact and role == "analysis")}
             for role, ds in readers.items():
                 if not _grid_matches(ds, self.plan, self.transform, self.specs[role], self.identity, role):
                     raise UserError("研究分析包的配套文件网格或标识不一致，未发布。")
-            for _, window in readers["analysis"].block_windows(1):
+            for _, window in readers["unmasked"].block_windows(1):
                 check_cancel(cancel)
                 observed = {role: ds.read(window=window) for role, ds in readers.items()}
                 if not np.isfinite(observed["unmasked"]).all():
@@ -227,8 +237,12 @@ class ResearchBundle:
             raise UserError("研究分析包的有效像元计数不一致或没有原始光谱像元，未发布。")
         audited = {}
         for role in ("analysis", "unmasked"):
+            if self.compact and role == "analysis":
+                continue
             audited[role] = audit_raster(self.partials[role], self.specs[role], totals[role], cancel,
                                           allow_empty=(role == "analysis"))
+        if self.compact:
+            audited["analysis"] = audited["unmasked"]
         for role in ("scl", "source"):
             audited[role] = {"size": self.partials[role].stat().st_size, "sha256": sha256_file(self.partials[role], cancel),
                              "valid_pixels": totals[role]}
@@ -248,6 +262,8 @@ class ResearchBundle:
         except (rasterio.errors.RasterioError, ValueError, OSError) as error:
             raise UserError("研究分析包校验失败，临时文件未发布。") from error
         bundle = {"schema": SCHEMA}
+        if self.compact:
+            bundle["storage"] = "single-unmasked"
         for role in ("unmasked", "scl", "source"):
             bundle[role] = {"file": self.paths[role].name, **audited[role]}
         bundle["sources"] = {"file": self.paths["sources"].name, "size": self.partials["sources"].stat().st_size,
@@ -259,7 +275,8 @@ class ResearchBundle:
         try:
             receipt_partial.write_text(json.dumps({**expected, **metadata}, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
             # The main TIFF and receipt are published last; rollback only files created by this attempt.
-            for role in ("unmasked", "scl", "source", "sources", "analysis"):
+            order = ("scl", "source", "sources", "unmasked") if self.compact else ("unmasked", "scl", "source", "sources", "analysis")
+            for role in order:
                 check_cancel(cancel)
                 publish_file(self.partials[role], self.paths[role])
                 published.append(self.paths[role])

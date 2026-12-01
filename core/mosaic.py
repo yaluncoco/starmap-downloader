@@ -507,10 +507,12 @@ def download_mosaic(geometry, scenes, options, output_dir, *, auth=None, cancel=
     bundle = ResearchBundle(target, plan, grid, identity) if is_research(options) else _AuxiliaryBundle(target, plan, grid, identity)
     cache_root = folder / ".download-cache" / identity
     cache_identity = {"schema": 1, "grid": plan["fingerprint"], "source": identity}
-    blocks_cache = ArrayCache(cache_root, cache_identity, bundle.specs)
+    local_inputs = bool(getattr(reader, "local_inputs", False))
+    blocks_cache = ArrayCache(cache_root, cache_identity, bundle.specs, enabled=not local_inputs,
+                             derived_analysis=options if options.get("compact_intermediate") else None)
     request_cache = ArrayCache(cache_root / "requests", cache_identity,
                                {"unmasked": {"count": len(options["bands"]), "dtype": "float32"},
-                                "scl": {"count": 1, "dtype": "uint8"}})
+                                "scl": {"count": 1, "dtype": "uint8"}}, enabled=not local_inputs)
     manifest_path = folder / ("下载记录_" + uuid4().hex[:10] + ".json")
     record = {"scene": "mosaic", "path": str(target), "status": "running", "source_fingerprint": identity,
               "selected_keys": [row["key"] for row in rows], "blocks": []}
@@ -558,8 +560,9 @@ def download_mosaic(geometry, scenes, options, output_dir, *, auth=None, cancel=
                 phase.update(status="skipped", completed_at=dt.datetime.now(dt.timezone.utc).isoformat())
             return {"folder": str(folder), "files": files, "manifest": str(manifest_path), "plan": plan, "empty_scenes": [], "used_dates": used_dates, "phases": phases}
         max_pixels = max(tile.width * tile.height for tile in tiles)
-        required = plan["bytes_per_scene"] * 3.2 + max_pixels * (len(options["bands"]) * 16 + 48) + 16 * 1024**2
-        required += plan.get("native_source_bytes", 0) * 1.1
+        required = plan["bytes_per_scene"] * (1.1 if local_inputs else 3.2) + max_pixels * (len(options["bands"]) * 16 + 48) + 16 * 1024**2
+        if not local_inputs:
+            required += plan.get("native_source_bytes", 0) * 1.1
         if process_download_first:
             required += plan.get("source_download_bytes", plan["max_requests"] * max_pixels * (len(options["bands"]) * 4 + 1)) * 1.1
         if shutil.disk_usage(folder).free < required:

@@ -162,8 +162,7 @@ def test_category_switch_and_raw_asset_workflow(server, raw_provider, tmp_path):
 
 
 @pytest.mark.browser
-def test_complete_safe_shortcut_preserves_region_dates_and_output(server, raw_provider, tmp_path):
-    from test_raw_workflow import COLL
+def test_complete_safe_shortcut_preserves_region_dates_and_output(server, tmp_path):
     pw = pytest.importorskip("playwright.sync_api")
     errors = []
     with pw.sync_playwright() as driver:
@@ -186,7 +185,8 @@ def test_complete_safe_shortcut_preserves_region_dates_and_output(server, raw_pr
         page.locator("#s2SafeShortcut").click()
         pw.expect(page.locator("#sourceProfile")).to_have_value("s2-cdse-zip")
         pw.expect(page.locator("#zipProcessing")).to_have_value("original")
-        pw.expect(page.locator("#zipOptions")).to_contain_text("每个选中产品保存一份官方 SAFE ZIP")
+        pw.expect(page.locator("#zipOptions")).to_contain_text("与官网同编号的 SAFE ZIP")
+        pw.expect(page.locator("#zipOptions")).to_contain_text("检索免登录")
         pw.expect(page.locator("#startDate")).to_have_value("2024-06-01")
         pw.expect(page.locator("#endDate")).to_have_value("2024-06-10")
         pw.expect(page.locator("#outputDirectory")).to_have_value(output)

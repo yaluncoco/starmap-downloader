@@ -1,7 +1,6 @@
 """Cross-month transfer limits and a barrier before any offline pixel processing."""
 from __future__ import annotations
 
-import copy
 import dataclasses
 import json
 import threading
@@ -14,17 +13,15 @@ from shapely.geometry import mapping, shape
 from conftest import D1, P1
 from core import monthly_scenes
 from core.http import HttpClient, check_cancel
-from core.native_catalogue import DOWNLOAD_ROOT
 from core.safe_zip import PROFILE
 from test_browser_downloads import NativeTransport
 from test_monthly import OPTIONS, prepare, search, selection
 from test_native_mosaic import AOI, native_fixture
-from test_safe_zip import TOKEN, UUIDS, archive, safe_members, zip_provider
+from test_safe_zip import TOKEN, UUIDS, archive, odata_product, safe_members, zip_provider
 
 
 def two_month_zip(client, upstream, paths, tmp_path, *, mode="original", workers=2, per_month=1):
     """Two UTC months, using small real SAFE rasters and independent identities."""
-    template = copy.deepcopy(upstream.features[0])
     identifiers = [UUIDS[0], UUIDS[1], "8049c2ac-8878-4cf5-97ba-16d9fa21a06f", "47ee0cf5-989d-4185-a2b2-cd862aac084b"]
     rows, upstream.payloads, upstream.members = [], {}, {}
     for month in (6, 7):
@@ -33,21 +30,12 @@ def two_month_zip(client, upstream, paths, tmp_path, *, mode="original", workers
             name = P1.replace("20240610", stamp)
             acquired = D1.replace("2024-06-10", f"2024-{month:02d}-{day:02d}")
             identifier = identifiers[len(rows)]
-            row = copy.deepcopy(template)
-            members, aliases = safe_members(paths, name, acquired)
+            members = safe_members(paths, name, acquired)
             body = archive(members)
-            row["id"] = name
-            row["properties"]["datetime"] = acquired
-            row["assets"] = {
-                "product": {"href": f"{DOWNLOAD_ROOT}/Products({identifier})/$value", "roles": ["archive"]},
-                **{alias: {"href": f"{DOWNLOAD_ROOT}/Products({identifier})/Nodes({name})/Nodes({Path(member).name})/$value",
-                           "roles": ["metadata" if alias.endswith("metadata") or alias == "safe_manifest" else "data"],
-                           "file:size": len(members[name + "/" + member])}
-                   for alias, member in aliases.items()}}
-            rows.append(row)
+            rows.append(odata_product(name, identifier, acquired))
             upstream.payloads[identifier] = body
             upstream.members[identifier] = members
-    upstream.features = rows
+    upstream.products = rows
     client.post("raw-connect", {"method": "token", "token": TOKEN})
     aoi = client.post("aoi", {"geometry": json.loads(json.dumps(mapping(AOI.buffer(-.001))))})
     found = client.wait(client.post("monthly-search", {"geometry": aoi["geometry"], "profile": PROFILE,
@@ -104,7 +92,7 @@ def test_single_product_months_share_concurrency_and_all_downloads_precede_proce
         assert all(date[:7] == row["month"] for row in job["result"]["months"] for date in row["result"]["used_dates"])
     else:
         assert len(document["phases"]) == 1
-        assert [Path(file["path"]).name for file in job["result"]["files"]] == [row["id"] + ".zip" for row in zip_provider.features]
+        assert [Path(file["path"]).name for file in job["result"]["files"]] == [row["Name"] + ".zip" for row in zip_provider.products]
     assert {row["month"] for row in job["detail"]["product_queue"]} == {"2024-06", "2024-07"}
     assert len(job["detail"]["product_queue"]) == 2
 

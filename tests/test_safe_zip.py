@@ -21,7 +21,7 @@ from conftest import D1, D2, P1, P2, StubResponse, assert_download_prefix, serve
 from core import monthly_scenes
 from core.errors import UserError
 from core.http import CATALOGUE_URL, HttpClient, check_cancel
-from core.native_catalogue import DOWNLOAD_ROOT, STAC_ROOT
+from core.native_catalogue import DOWNLOAD_ROOT
 from core.planning import RESEARCH_BANDS
 from core.research_bundle import NODATA
 from core.safe_zip import PROFILE, check_zip_target, verify_safe_archive
@@ -45,7 +45,7 @@ def archive(members):
 def safe_members(paths, product, acquired):
     """Real small rasters and XML; rebuild the SAFE inventory in standard directories."""
     granule = f"GRANULE/L2A_T50TMK_A001_{product.split('_')[2]}/"
-    members, aliases = {}, {}
+    members = {}
     for alias, path in paths.items():
         if alias == "safe_manifest":
             continue
@@ -64,7 +64,6 @@ def safe_members(paths, product, acquired):
             resolution = alias.split("_")[1]
             name = granule + f"IMG_DATA/R{resolution}/T50TMK_{product.split('_')[2]}_{alias}.jp2"
             body = path.read_bytes()
-        aliases[alias] = name
         members[product + "/" + name] = body
     # Include an unselected auxiliary file: ZIP-only must preserve it too.
     members[product + "/AUX_DATA/auxiliary.bin"] = b"complete product auxiliary payload"
@@ -74,43 +73,42 @@ def safe_members(paths, product, acquired):
         ET.SubElement(stream, "fileLocation", href="./" + name[len(product) + 1:])
         ET.SubElement(stream, "checksum", checksumName="SHA3-256").text = hashlib.sha3_256(body).hexdigest()
     members[product + "/manifest.safe"] = ET.tostring(root, encoding="utf-8")
-    aliases["safe_manifest"] = "manifest.safe"
-    return members, aliases
+    return members
+
+
+def odata_product(name=P1, identifier=UUIDS[0], acquired=D1, region=AOI, *, cloud=0.04,
+                  size=1_000_000_000, online=True):
+    return {"Id": identifier, "Name": name, "GeoFootprint": mapping(region),
+            "ContentDate": {"Start": acquired, "End": acquired}, "ContentLength": size, "Online": online,
+            "Attributes": [{"Name": "productType", "Value": "S2MSI2A"}, {"Name": "cloudCover", "Value": cloud}]}
 
 
 class ZipProvider:
     """Accept catalogue and exact full-product GET only; reject all pixel APIs and Nodes."""
     def __init__(self, paths):
-        self.features, self.members, self.payloads = [], {}, {}
+        self.products, self.members, self.payloads = [], {}, {}
         self.calls, self.archive_gets, self.ranges = [], [], []
         self.pause, self.redirect, self.changed_tag = False, False, False
         self.started = threading.Event()
         for product, acquired, identifier in zip((P1, P2), (D1, D2), UUIDS):
-            members, aliases = safe_members(paths, product, acquired)
+            members = safe_members(paths, product, acquired)
             self.members[identifier] = members
             self.payloads[identifier] = archive(members)
-            self.features.append({
-                "id": product, "collection": "sentinel-2-l2a", "geometry": mapping(AOI),
-                "properties": {"datetime": acquired, "eo:cloud_cover": 0.04},
-                "assets": {
-                    "product": {"href": f"{DOWNLOAD_ROOT}/Products({identifier})/$value", "roles": ["archive"]},
-                    **{alias: {
-                        "href": f"{DOWNLOAD_ROOT}/Products({identifier})/Nodes({product})/Nodes({Path(name).name})/$value",
-                        "roles": ["metadata" if alias.endswith("metadata") or alias == "safe_manifest" else "data"],
-                        "file:size": len(members[product + "/" + name])} for alias, name in aliases.items()}}})
+            self.products.append(odata_product(product, identifier, acquired))
 
     def request(self, method, url, *, cancel=None, **kwargs):
         check_cancel(cancel)
         headers = kwargs.get("headers", {})
         self.calls.append((method, url))
-        if url == STAC_ROOT + "/search":
-            assert method == "POST" and "Authorization" not in headers and "auth" not in kwargs
-            return StubResponse(data={"features": copy.deepcopy(self.features), "links": []})
+        if url == CATALOGUE_URL:
+            assert method == "GET" and "Authorization" not in headers and "auth" not in kwargs
+            assert "S2MSI2A" in kwargs["params"]["$filter"] and "ContentLength" in kwargs["params"]["$select"]
+            return StubResponse(data={"value": copy.deepcopy(self.products)})
         match = re.fullmatch(re.escape(CATALOGUE_URL) + r"\(([^)]+)\)", url)
         if match:
             assert method == "GET" and "Authorization" not in headers
             identifier = match[1]
-            product = next(row["id"] for row in self.features if identifier in row["assets"]["product"]["href"])
+            product = next(row["Name"] for row in self.products if identifier == row["Id"])
             # The catalogue checksum/length describe the directory product, not a dynamically packed ZIP.
             return StubResponse(data={"Id": identifier, "Name": product, "Online": True,
                 "ContentLength": 999999999, "Checksum": [{"Algorithm": "MD5", "Value": "0" * 32}]})
@@ -179,6 +177,10 @@ def test_default_zip_saves_exact_one_product_file_and_never_starts_local_process
     _, (request, plan) = zip_search(client, tmp_path, monthly=monthly)
     assert plan["requires"] == ["odata"] and plan["pipeline"] == "download-zip"
     assert (plan["archive_only"] if monthly else plan["archive_count"] == 2)
+    assert plan["estimated_bytes"] == plan["native_source_bytes"] == 2_000_000_000
+    assert plan["native_size_unknown"] is False
+    raw_plan = plan["months"][0]["plan"] if monthly else plan
+    assert all(target["bytes"] is None for target in raw_plan["targets"])
     def forbidden(*args, **kwargs):
         raise AssertionError("ZIP-only download started mosaic, crop or extraction")
     monkeypatch.setattr(monthly_scenes, "download_mosaic", forbidden)
@@ -424,6 +426,8 @@ def test_fresh_edge_defaults_to_whole_zip_and_can_switch_local_analysis_and_mont
         page.wait_for_function("()=>!state.busy&&state.plan?.scene_count===2", timeout=15000)
         page.locator("#downloadSelected").click()
         pw.expect(page.locator("#planDetails")).to_contain_text("完整原始 SAFE ZIP")
+        pw.expect(page.locator("#planDetails")).to_contain_text("预计联网下载量")
+        pw.expect(page.locator("#planDetails")).to_contain_text("不生成 GeoTIFF")
         pw.expect(page.locator("#planDetails")).to_contain_text("标准下载 · 系统网络")
         pw.expect(page.locator("#planDetails")).to_contain_text("最多 2 个完整产品")
         pw.expect(page.locator("#planNote")).to_contain_text("SAFE 清单成员校验值")
@@ -442,10 +446,12 @@ def test_fresh_edge_defaults_to_whole_zip_and_can_switch_local_analysis_and_mont
         page.locator("#zipWorkers").select_option("4")
         page.locator("#zipProcessing").select_option("analysis")
         page.wait_for_function("()=>!state.busy&&state.plan?.kind==='monthly-scenes'&&state.plan.options.download_workers===4", timeout=15000)
-        pw.expect(page.locator("#downloadEstimate")).to_contain_text("在本地处理")
+        pw.expect(page.locator("#downloadEstimate")).to_contain_text("本地建议预留")
         assert "次请求" not in page.locator("#downloadEstimate").inner_text()
         page.locator("#downloadSelected").click()
         pw.expect(page.locator("#planDetails")).to_contain_text("本地完整拼接")
+        pw.expect(page.locator("#planDetails")).to_contain_text("预计联网下载量")
+        pw.expect(page.locator("#planDetails")).to_contain_text("本地裁剪成果")
         pw.expect(page.locator("#planDetails")).to_contain_text("标准下载 · 直连")
         pw.expect(page.locator("#planDetails")).to_contain_text("最多 4 个完整产品")
         assert "预计请求数量" not in page.locator("#planDetails").inner_text()
@@ -460,8 +466,18 @@ def test_fresh_edge_defaults_to_whole_zip_and_can_switch_local_analysis_and_mont
         assert "每月一份拼接影像" not in page.locator("#downloadEstimate").inner_text()
         page.locator("#downloadSelected").click()
         pw.expect(page.locator("#planDetails")).to_contain_text("个完整 ZIP")
+        pw.expect(page.locator("#planDetails")).to_contain_text("预计联网下载量")
+        pw.expect(page.locator("#planDetails")).to_contain_text("不生成 GeoTIFF")
         pw.expect(page.locator("#planDetails")).to_contain_text("标准下载 · 直连")
         pw.expect(page.locator("#planDetails")).to_contain_text("最多 4 个完整产品")
         assert page.evaluate("state.plan.months.filter(row=>row.plan).every(row=>row.options.download_engine==='http-direct'&&row.options.download_workers===4)")
+        page.locator("#downloadDialog [data-close]").first.click()
+        page.locator("#zipProcessing").select_option("analysis")
+        page.wait_for_function("()=>!state.busy&&state.plan?.kind==='monthly'&&state.plan.storage_mode==='compact'&&!state.plan.archive_only", timeout=15000)
+        page.locator("#downloadSelected").click()
+        original = page.locator("#planDetails .plan-grid>div").filter(has_text="本地保留 ZIP")
+        pw.expect(original).to_contain_text("下载的原件")
+        pw.expect(original).not_to_contain_text("未压缩")
+        pw.expect(page.locator("#planDetails")).to_contain_text("本地建议预留")
         assert not errors, errors
         browser.close()

@@ -10,6 +10,7 @@
   <link rel="icon" type="image/svg+xml" href="assets/globe-orbit.svg">
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="workflow.css">
+  <link rel="stylesheet" href="scene-browser.css">
   <script src="vendor/leaflet/leaflet.js" defer></script>
   <script src="vendor/leaflet-draw/leaflet.draw.js" defer></script>
   <script src="accounts.js" defer></script>
@@ -18,6 +19,7 @@
   <script src="map.js" defer></script>
   <script src="batch.js" defer></script>
   <script src="spatial.js" defer></script>
+  <script src="scene-browser.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -132,7 +134,7 @@
             <select id="zipWorkers" data-lock><option value="2">2 个（默认）</option><option value="1">1 个</option><option value="3">3 个</option><option value="4">4 个（官方上限）</option></select>
             <p class="field-note" id="zipEngineNote">Edge 直接接收原始文件并写入磁盘。已完成产品校验后复用；有源版本记录的中断文件用标准下载续传。多个产品可同时下载，单景速度取决于官方服务和网络。</p>
             <div class="account-help-links"><button id="zipBrowser" class="inline-link" type="button">打开 Copernicus Browser</button><button id="zipQuotas" class="inline-link" type="button">查看官方下载配额</button></div>
-            <p class="field-note">每个选中产品保存一份官方 SAFE ZIP，文件名与官网一致，包含全部波段、质量图层和元数据。下载使用已保存的 CDSE 账号；官网页面可以使用自己的登录会话。</p>
+            <p class="field-note">每个选中产品下载一个与官网同编号的 SAFE ZIP。只要原件时选「保存完整 ZIP」，不会生成 GeoTIFF；拼接、裁剪会额外占用磁盘，不增加 ZIP 下载量。检索免登录，下载需 CDSE 账号。</p>
           </div>
           <div id="opticalOptions">
           <label for="imageMode">导出内容</label>
@@ -145,6 +147,7 @@
           <select id="imageLayout" data-lock><option value="mosaic">跨日期拼接 · 一份研究区影像（推荐）</option><option value="series">时间序列 · 每个选中产品分别导出</option></select>
           <label class="checkbox-label" id="mosaicFallbackField"><input type="checkbox" id="mosaicFallback" checked data-lock><span>用已选影像补齐云和无数据位置</span></label>
           <p id="mosaicDescription" class="field-note">在地图上选择影像块。交叠处默认云量较低优先；像元来源图保留实际产品和日期。未被选中影像覆盖的位置为 NoData。</p>
+          <div id="storageModeField" hidden><label for="storageMode">本地中间文件</label><select id="storageMode" data-lock><option value="compact">精简保存 · 无损，推荐</option><option value="full">完整保存 · 含中间掩膜副本</option></select><p class="field-note">精简模式保留完整光谱、SCL 和来源，中间文件只存一份光谱。最终研究包仍含主影像及未掩膜备份。20 米输出的像元数量约为 10 米的四分之一。</p></div>
           <p class="field-note compact">日期与采集时间按 UTC。云掩膜保留 SCL 2、4、5、6、7、11，雪类 11 保留；研究包备份可重新筛选。</p>
           <p class="field-note">需要 B01、B09、云概率、AOT、水汽和完整角度/元数据时，<button id="s2SafeShortcut" class="inline-link" type="button" data-lock>下载完整 Sentinel-2 SAFE</button>。整包保留原始覆盖范围。</p>
           </div>
@@ -276,8 +279,9 @@
       </div>
 
       <section id="resumeDownloads" class="resume-downloads" hidden aria-label="未完成下载"><strong>未完成的下载</strong><p>关闭软件后仍可继续原任务。已完成影像核验后跳过。</p><div id="resumeDownloadList"></div></section>
-      <section class="scenes-panel">
-        <div class="scenes-heading"><div><h2>候选产品 <span id="sceneCount" class="count-badge">0</span></h2><p id="scenesSubtitle">每行一个官方源产品，下载后保存同名完整 ZIP。</p></div><div class="scene-selection-actions"><button id="selectAll" class="inline-link" disabled>全选</button><span>·</span><button id="selectNone" class="inline-link" disabled>清空选择</button></div></div>
+      <section id="scenesPanel" class="scenes-panel">
+        <div id="sceneListResize" class="scene-list-resize" role="separator" tabindex="0" aria-label="拖动调整影像列表高度；方向键调整，双击恢复" aria-orientation="horizontal" aria-valuemin="460" aria-valuemax="1400" aria-valuenow="480" title="向上拖动扩大列表 · 双击恢复默认高度"></div>
+        <div class="scenes-heading"><div><h2>候选产品 <span id="sceneCount" class="count-badge">0</span></h2><p id="scenesSubtitle">每行一个官方源产品，下载后保存同名完整 ZIP。</p></div><div class="scene-selection-actions"><button id="selectAll" class="inline-link" title="选中本次检索的全部可用产品，包括筛选隐藏的产品" disabled>全选</button><span>·</span><button id="selectNone" class="inline-link" disabled>清空选择</button><button id="expandScenes" type="button" aria-pressed="false">展开列表</button></div></div>
         <div id="monthlyResults" class="monthly-results" hidden><div class="monthly-results-heading"><strong id="monthlySelectionSummary"></strong><label>查看月份 <select id="monthResultSelect" data-lock></select></label></div><div id="monthlyResultTabs" class="monthly-result-tabs" aria-label="各月产品与下载选择"></div></div>
         <div id="batchResultTabs" class="batch-result-tabs" role="tablist" aria-label="主数据与附带数据结果" hidden></div>
         <div id="coveragePanel" class="coverage-panel" hidden>
@@ -289,7 +293,9 @@
         <div id="companionResults" class="companion-results" hidden></div>
         <div id="scenesEmpty" class="scenes-empty"><div class="empty-illustration"><span class="empty-orbit"></span><svg class="icon"><use href="#i-satellite"/></svg><i></i><i></i></div><strong>让影像覆盖你的研究区</strong><span>设置区域和时间，点击「查找可下载影像」。</span></div>
         <div id="scenesLoading" class="scenes-loading" hidden><span class="spinner"></span><strong>正在检索官方影像目录</strong><span id="searchMessage" aria-live="polite">准备检索…</span><button type="button" id="cancelSearch" class="inline-link danger" disabled>取消检索</button></div>
-        <div id="scenesTableWrap" class="scenes-table-wrap" hidden><table class="scenes-table"><thead><tr><th class="check-column"></th><th><span id="sceneDateHeading">采集时间</span> <span>UTC</span></th><th>卫星</th><th id="tileHeading">瓦片</th><th>整景云量</th><th id="coverageHeading">区域覆盖</th></tr></thead><tbody id="scenesBody"></tbody></table></div>
+        <div class="scene-browser-tools"><label class="sr-only" for="sceneFilter">按日期、瓦片或产品编号筛选</label><input type="search" id="sceneFilter" placeholder="筛选日期、瓦片、产品编号"><label><input type="checkbox" id="selectedScenesOnly">只看已选</label><button id="clearSceneFilter" type="button" class="inline-link">清除筛选</button><span id="sceneVisibleCount" aria-live="polite">显示 0 / 0 · 已选 0</span></div>
+        <p id="sceneFilterEmpty" class="scene-filter-empty" hidden>没有符合当前列表筛选的产品。清除筛选可查看全部；下载选择保持不变。</p>
+        <div id="scenesTableWrap" class="scenes-table-wrap" tabindex="0" aria-label="候选影像列表，可使用方向键或 PageDown 翻阅" hidden><table class="scenes-table"><thead><tr><th class="check-column"></th><th><span id="sceneDateHeading">采集时间</span> <span>UTC</span></th><th>卫星</th><th id="tileHeading">瓦片</th><th>整景云量</th><th id="coverageHeading">区域覆盖</th></tr></thead><tbody id="scenesBody"></tbody></table></div>
         <div class="download-footer"><div id="downloadEstimate" class="download-estimate"><strong>尚未选择影像</strong><span>选择后查看分辨率、预计体积和处理量。</span></div><button id="retryPlan" class="inline-link" type="button" hidden>重新检查计划</button><button id="downloadSelected" class="button button-primary" disabled><svg class="icon"><use href="#i-download"/></svg><span>下载选中影像</span><span id="selectedCount" class="button-count" hidden>0</span></button></div>
       </section>
     </section>

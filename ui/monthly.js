@@ -26,6 +26,7 @@ const Monthly = {
     $("timeModeField").hidden=!supported;
     if(!supported)$("timeMode").value="dates";
     const enabled=this.enabled();
+    $("storageModeField").hidden=!(enabled||isZip())||isZipOnly();
     $("timeMode").querySelector('option[value="monthly"]').textContent=isZipOnly()?"按月下载 · 保存全部已选 ZIP":"按月下载 · 每月一份拼接影像";
     $("monthlyFields").querySelector("p").textContent=isZipOnly()?"支持跨年；每月独立选择产品，保存该月全部已选完整 ZIP。无匹配月份不生成文件。":"支持跨年；先下载全部已选月份的整景，再逐月本地拼接并裁剪完整研究区。无匹配月份不生成文件。";
     $("monthlyFields").hidden=!enabled;$("dateFields").hidden=enabled||!dateEnabled();
@@ -49,7 +50,7 @@ const Monthly = {
     this.active=month;state.scenes=group.scenes;state.query=group.query;state.selected=group.selected;
     Spatial.priorities.set("primary",group.priority);Spatial.summary=null;
     this.renderResults();renderScenes(!initial);renderEstimate();
-    if(!group.scenes.length){$("scenesEmpty").querySelector("strong").textContent=group.status==="failed"?`${month} 检索失败`:`${month} 没有匹配影像`;$("scenesEmpty").querySelector(":scope > span").textContent=group.error||"该月不生成影像，不会使用相邻月份的产品补缺。";}
+    if(!group.scenes.length){$("scenesEmpty").querySelector("strong").textContent=group.status==="failed"?`${month} 检索失败`:`${month} 没有匹配影像`;$("scenesEmpty").querySelector(":scope > span").textContent=group.error||(isZip()?"可以调高整景云量上限后重试。":"该月不生成影像，不会使用相邻月份的产品补缺。");}
   },
   renderResults() {
     const visible=this.enabled()&&!!this.query;
@@ -68,16 +69,21 @@ const Monthly = {
   spatialRequest(current) {return {...Cities.request(),profile:state.profile,monthly_id:this.query.id,month:this.active,query_id:current.query.id,criteria:current.criteria,scene_keys:[...current.selected],options:{priority:this.current().priority}};},
   planHtml(plan) {
     const zip=plan.archive_only;
-    const rows=[["研究区域",plan.boundary_name+" · "+(plan.region?.scope||"完整所选边界")],["月份范围",`${plan.start_month} — ${plan.end_month} (UTC)`],["输出数量",zip?`${plan.scene_count} 个完整 ZIP · ${plan.output_count} 个月`:`${plan.output_count} 个月 · 每月一份城市裁剪影像`],["时间与来源",plan.time_note],["下载顺序",zip?"并发下载全部已选月份的完整 ZIP；各月共享总并发上限，已完成文件校验后复用。":isZip()?"先并发下载全部已选月份的完整 ZIP；全部下载结束后逐月本地拼接与裁剪，各阶段可继续。":"先下载全部已选月份的整景；下载结束后逐月只读本地文件拼接、裁剪，已完成文件核验后复用。"]];
+    const source=plan.profile==="s2-process"?"Sentinel Hub 整景导出（不是官网下载的 ZIP）":isZip()?"CDSE 官方完整 SAFE ZIP（与网页同产品）":"整景原件";
+    const download=sourceTransferSize(plan)+(plan.profile==="s2-process"?"（按未压缩导出估算）":"");
+    const rows=[["研究区域",plan.boundary_name+" · "+(plan.region?.scope||"完整所选边界")],["月份范围",`${plan.start_month} — ${plan.end_month} (UTC)`],["下载内容",`${plan.scene_count} 个源产品 · ${source}`],["预计联网下载量",download],["本地输出",zip?`${plan.scene_count} 个完整 ZIP，不生成 GeoTIFF`:`${plan.output_count} 个月 · 每月一份裁剪影像`],["处理顺序",zip?"仅下载、校验并保存所选 ZIP":"先下载全部所选产品，再逐月离线拼接、裁剪"]];
     if(isZip()){
       const choices=plan.months.filter(row=>row.plan).map(row=>row.options);
       rows.push(["下载方式",[...new Set(choices.map(o=>zipEngineLabel(o.download_engine)))].join(" / ")],["同时下载",[...new Set(choices.map(o=>`最多 ${o.download_workers??2} 个完整产品`))].join(" / ")]);
     }
-    if(!zip)rows.splice(3,0,["城市裁剪成果",`${sizeLabel(plan.estimated_bytes)}（未压缩，含配套图层）`]);
-    if(plan.native_source_bytes)rows.push([state.profile==="s2-process"?"整景导出":isZip()?"完整 ZIP 体积估算":"整景原件",`约 ${sizeLabel(plan.native_source_bytes)}，下载后保留并可复用`]);
-    if(plan.whole_mosaic_bytes)rows.push(["整月中间影像",`${sizeLabel(plan.whole_mosaic_bytes)}（未压缩，拼接后保留）`]);
-    if(plan.staging_required_bytes)rows.push(["输出及临时空间",`按未压缩数据估算至少 ${sizeLabel(plan.staging_required_bytes)}`]);
-    if(plan.estimated_pu)rows.push(["处理额度",`约 ${plan.estimated_pu.toFixed(2)} PU`]);
+    if(plan.storage_mode==="compact"){
+      rows.push(["中间文件","精简保存 · 完整光谱仅存一份，无损压缩"]);
+      rows.push([plan.profile==="s2-cdse-zip"?"本地保留 ZIP":"本地整景文件",plan.profile==="s2-process"?`${sizeLabel(plan.source_storage_bytes)}（未压缩估算）`:sourceTransferSize(plan)+"（下载的原件）"]);
+    }
+    if(!zip)rows.push(["本地裁剪成果",`${sizeLabel(plan.estimated_bytes)}（未压缩，含配套图层）`]);
+    if(plan.whole_mosaic_bytes)rows.push(["本地整月中间影像",`${sizeLabel(plan.whole_mosaic_bytes)}（未压缩，拼接后保留）`]);
+    if(plan.staging_required_bytes)rows.push(["本地建议预留",`约 ${sizeLabel(plan.staging_required_bytes)}（含源文件、成果和临时空间）`]);
+    if(plan.estimated_pu)rows.push(["Sentinel Hub 处理额度",`约 ${plan.estimated_pu.toFixed(2)} PU`]);
     return `<div class="plan-grid">${rows.map(([label,value])=>`<div><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join("")}</div><div class="monthly-plan-list">${plan.months.map(row=>`<div><strong>${escapeHtml(row.month)}</strong><span>${row.plan?row.plan.kind==="original"?`${row.selected_count} 个完整 ZIP · 产品覆盖 ${row.plan.coverage_percent.toFixed(2)}%`:`${row.selected_count} 个产品 · 覆盖 ${row.plan.coverage_percent.toFixed(2)}% · ${row.plan.resolution} 米`:row.status==="search_failed"?"检索失败，需要重新检索":row.status==="empty"?"无匹配，不生成文件":"未选择，不生成文件"}</span>${row.plan?`<small>${escapeHtml(row.options.label||"完整官方 SAFE ZIP")}</small>`:""}</div>`).join("")}</div><div class="plan-folder"><span>保存到</span><strong id="planPreviewFolder"></strong></div>`;
   },
   progress(groups=[]) {

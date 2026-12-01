@@ -117,7 +117,8 @@ def _download_series_blocks(entries, records, tiles, plan, options, aoi_shape, f
             record["status"] = "downloading"
             specs = output_specs(options) if is_research(options) else {"analysis": options}
             cache = ArrayCache(folder / ".download-cache" / identity,
-                               {"schema": 1, "grid": plan["fingerprint"], "source": identity}, specs)
+                               {"schema": 1, "grid": plan["fingerprint"], "source": identity}, specs,
+                               derived_analysis=options if options.get("compact_intermediate") else None)
             for tile in tiles:
                 check_cancel(cancel)
                 if not tile.intersects:
@@ -201,7 +202,7 @@ def download_scenes(geometry, scenes, options, output_dir, auth, *, cancel=None,
     if needed:
         max_tile_pixels = max(tile.width * tile.height for tile in tiles if tile.intersects)
         tile_bytes = max_tile_pixels * transfer_options(options)["count"] * (4 if options["dtype"] == "float32" else 1)
-        required = plan["bytes_per_scene"] * needed * 3.2 + tile_bytes * 4 + 16 * 1024 ** 2
+        required = plan["bytes_per_scene"] * needed * (2.2 if options.get("compact_intermediate") else 3.2) + tile_bytes * 4 + 16 * 1024 ** 2
         if shutil.disk_usage(folder).free < required:
             raise UserError(f"按未压缩影像及下载临时空间估算，输出磁盘至少需要约 {required / 1024 ** 2:.0f} MB 可用空间。请换一个文件夹，或分批下载。")
 
@@ -259,7 +260,7 @@ def download_scenes(geometry, scenes, options, output_dir, auth, *, cancel=None,
                 completed += plan["tiles_per_scene"]
                 record.update(status="skipped", **cached)
                 results.append({"path": str(target), "scene": scene["key"], "status": "skipped",
-                                **({"bundle": {role: str(path) for role, path in bundle_paths(target).items() if role != "analysis"}} if is_research(options) else {})})
+                                **({"bundle": {role: str(path) for role, path in bundle_paths(target, options).items() if role != "analysis"}} if is_research(options) else {})})
                 _save_json(manifest_path, manifest)
                 report(f"已存在匹配的影像，跳过 {label}", completed_scenes=scene_index + 1, file=str(target))
                 continue
@@ -267,7 +268,8 @@ def download_scenes(geometry, scenes, options, output_dir, auth, *, cancel=None,
             bundle = ResearchBundle(target, plan, grid_transform, identity) if is_research(options) else None
             cache_root = folder / ".download-cache" / identity
             blocks_cache = ArrayCache(cache_root, {"schema": 1, "grid": plan["fingerprint"], "source": identity},
-                                      bundle.specs if bundle else {"analysis": options})
+                                      bundle.specs if bundle else {"analysis": options},
+                                      derived_analysis=options if options.get("compact_intermediate") else None)
             partial = bundle.partials["analysis"] if bundle else target.with_name(target.stem + "." + uuid.uuid4().hex[:8] + ".partial.tif")
             tile_file = folder / (".block_" + uuid.uuid4().hex + ".tif")
             fill = 0 if options["nodata"] is None else options["nodata"]

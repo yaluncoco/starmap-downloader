@@ -18,9 +18,10 @@ from uuid import UUID
 
 from .errors import UserError
 from .http import check_cancel
-from .native_catalogue import DOWNLOAD_ROOT, download_asset, raw_item, search_original
+from .native_catalogue import DOWNLOAD_ROOT, download_asset
 from .native_mosaic import NATIVE_RESOLUTION, _nodes, _one, _xml, native_metadata
 from .raw_download import raw_plan
+from .safe_zip_catalogue import search_zip
 from .scene_identity import SAFE_ID, utc_text, utc_time
 from .spatial_selection import footprint, polygon_area
 
@@ -55,28 +56,13 @@ def check_zip_target(target):
     return name
 
 
-def search_zip(geometry, start, end, max_cloud, *, cancel=None, progress=None):
-    """Use the official catalogue, preserving the exact product used by Browser downloads."""
-    def parse(feature, region, collection, first=None, last=None, **kwargs):
-        original = raw_item(feature, region, collection, first, last, **kwargs)
-        if original is None:
-            return None
-        parsed = SAFE_ID.fullmatch(original["key"])
-        cloud = original.get("cloud_max")
-        if not parsed or cloud is not None and cloud > max_cloud:
-            return None
-        scene = copy.deepcopy(original)
-        name = original["key"].removesuffix(".SAFE") + ".SAFE"
-        scene.update(key=name, title=name, platform=parsed[1], tiles=[parsed[3]],
-                     overpass_key=parsed[1] + "_" + parsed[2])
-        scene["products"][0].update(id=name, acquisition_utc=scene["datetime"])
-        scene["raw"]["available"] = bool(scene["raw"]["uuid"])
-        if not scene["raw"]["available"]:
-            scene["raw"]["unavailable_reason"] = "官方目录没有提供此版本的完整 ZIP 下载入口"
-        return scene
-
-    return search_original(geometry, "sentinel-2-l2a", start, end, cancel=cancel,
-                           progress=progress, row_parser=parse)
+def _archive_estimate(scene):
+    raw = scene["raw"]
+    if "product_bytes" in raw:
+        return raw["product_bytes"]
+    # Frozen legacy tasks used the sum of STAC member sizes. Leave their plan
+    # (and therefore their resume and storage fingerprints) unchanged.
+    return sum(asset.get("bytes") or 0 for asset in raw["assets"]) or None
 
 
 def build_zip_plan(geometry, scenes, options=None):
@@ -88,8 +74,10 @@ def build_zip_plan(geometry, scenes, options=None):
         target["name"] = target["key"].removesuffix(".SAFE") + ".SAFE"
         target["identity"] = {"kind": ARCHIVE_KIND, "product": target["name"], "uuid": target["uuid"]}
         check_zip_target(target)
-    # Published JP2/member sizes are an estimate of the archive, not a ZIP Content-Length.
-    estimated = sum(asset.get("bytes") or 0 for scene in scenes for asset in scene["raw"]["assets"])
+    # Catalogue product size estimates transfer volume. Never use it as the
+    # exact ZIP response length, nor count member sizes again.
+    sizes = [_archive_estimate(scene) for scene in scenes]
+    estimated = sum(size or 0 for size in sizes)
     covered = geometry.intersection(unary_union([footprint(scene) for scene in scenes]))
     signature = {"schema": 1, "geometry": mapping(normalize(geometry)), "targets": plan["targets"], "options": original_options}
     # Execution choices belong to the frozen task, while the output/cache path
@@ -105,6 +93,8 @@ def build_zip_plan(geometry, scenes, options=None):
                 download_engine=options["download_engine"], download_workers=min(options["download_workers"], len(scenes)),
                 coverage={"coverage_percent": min(100., 100 * polygon_area(covered) / polygon_area(geometry))},
                 source_note="逐产品下载与官网相同的完整 SAFE ZIP，保留全部波段、质量图层与元数据。")
+    if any("product_bytes" in scene["raw"] for scene in scenes):
+        plan["native_size_unknown"] = any(size is None for size in sizes)
     return plan
 
 

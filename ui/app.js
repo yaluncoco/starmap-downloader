@@ -112,9 +112,18 @@ function friendlyArea(km2) {
   return km2 >= 1 ? `${km2.toLocaleString("zh-CN",{maximumFractionDigits:2})} km²` : `${Math.round(km2*1e6).toLocaleString("zh-CN")} m²`;
 }
 function sizeLabel(bytes) {
-  if(bytes < 1024**2)return bytes < 1024 ? "小于 1 KB" : `${Math.round(bytes/1024)} KB`;
-  if(bytes < 1024**3)return `${(bytes/1024**2).toFixed(1)} MB`;
-  return `${(bytes/1024**3).toFixed(2)} GB`;
+  if(bytes < 1024**2)return bytes < 1024 ? "小于 1 KiB" : `${Math.round(bytes/1024)} KiB`;
+  if(bytes < 1024**3)return `${(bytes/1024**2).toFixed(1)} MiB`;
+  return `${(bytes/1024**3).toFixed(2)} GiB`;
+}
+function sourceTransferSize(plan) {
+  const bytes=plan.native_source_bytes;
+  return bytes>0?`约 ${sizeLabel(bytes)}${plan.native_size_unknown?" + 部分产品大小待定":""}`:"下载时确定";
+}
+function showSearchError(message) {
+  $("scenesEmpty").hidden=false;
+  $("scenesEmpty").querySelector("strong").textContent="检索失败";
+  $("scenesEmpty").querySelector(":scope > span").textContent=message;
 }
 function updateButtons() {
   const available=updates.release?.status==="available", canDownload=available&&updates.release.installer_bytes>0;
@@ -191,7 +200,7 @@ function options() {
   if(isRaw())return {mode:$("rawMode").value,asset:$("rawAsset").value,assets:[...state.pickedFiles].sort(),transport:rawRoute()};
   if(isDem())return {mode:$("demMode").value};
   if(isRtc())return {mode:"rtc",resolution:Number($("rtcResolution").value),bands:rtcInputs().filter(input=>input.checked).map(input=>input.value)};
-  return {mode:$("imageMode").value,resolution:Number($("resolution").value),max_cloud:Number($("maxCloud").value),mask_clouds:$("maskClouds").checked,bands:[...document.querySelectorAll("#customBands input:checked")].map(input=>input.value),layout:isNativeS3()||isZip()?"mosaic":$("imageLayout").value,priority:Spatial.priorityFor("primary"),fill_gaps:$("mosaicFallback").checked,...zipSettings};
+  return {mode:$("imageMode").value,resolution:Number($("resolution").value),max_cloud:Number($("maxCloud").value),mask_clouds:$("maskClouds").checked,bands:[...document.querySelectorAll("#customBands input:checked")].map(input=>input.value),layout:isNativeS3()||isZip()?"mosaic":$("imageLayout").value,priority:Spatial.priorityFor("primary"),fill_gaps:$("mosaicFallback").checked,...((Monthly.enabled()||isZip())?{storage_mode:$("storageMode").value}:{}),...zipSettings};
 }
 function renderZipEngine() {
   const engine=$("zipEngine").value;
@@ -522,6 +531,7 @@ function configureMap() {
 }
 async function toggleMapSize() {
   if(!map)return;
+  if(SceneBrowser.expanded)SceneBrowser.expand(false);
   const expanded=document.querySelector(".workspace").classList.toggle("map-expanded");
   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
   map.invalidateSize({pan:false});
@@ -651,6 +661,7 @@ async function searchPlaces(event) {
 }
 
 function clearScenes() {
+  SceneBrowser.reset();
   clearTimeout(planTimer);
   state.scenes=[];state.selected.clear();state.plan=null;state.query=null;state.planVersion++;Batch.clearResults();
   Monthly.clear();$("retryPlan").hidden=true;
@@ -669,18 +680,20 @@ function firstSelection() {
 function renderScenes(skipPlan=false) {
   if(Monthly.query){Monthly.capture();Monthly.renderResults();}
   $("sceneCount").textContent=String(state.scenes.length);$("scenesLoading").hidden=true;$("scenesEmpty").hidden=!!state.scenes.length;$("scenesTableWrap").hidden=!state.scenes.length;
-  if(!state.scenes.length){$("scenesEmpty").querySelector("strong").textContent="该条件下没有找到影像";$("scenesEmpty").querySelector(":scope > span").textContent=isDem()?"公开 DEM 索引没有覆盖该研究区的瓦片。":isWorldCover()?"只发布 2020 和 2021 年度产品。请检查日期范围或调整为有覆盖的研究区。":isSlc()?"没有符合条件的精确历史存档 ZIP。此入口不覆盖全球，不提供 2024-04-04 之后的采集数据。":"请调整日期、影像类别、筛选条件或研究区。";}
+  if(!state.scenes.length){$("scenesEmpty").querySelector("strong").textContent="该条件下没有找到影像";$("scenesEmpty").querySelector(":scope > span").textContent=isZip()?"可将整景云量上限调到 100%，或扩大日期范围后重新检索。检索不需要登录。":isDem()?"公开 DEM 索引没有覆盖该研究区的瓦片。":isWorldCover()?"只发布 2020 和 2021 年度产品。请检查日期范围或调整为有覆盖的研究区。":isSlc()?"没有符合条件的精确历史存档 ZIP。此入口不覆盖全球，不提供 2024-04-04 之后的采集数据。":"请调整日期、影像类别、筛选条件或研究区。";}
   $("scenesBody").innerHTML=state.scenes.map(scene=>{
     const cloud=scene.cloud_max??0, coverage=scene.coverage_percent;
     const available=selectable(scene), checked=state.selected.has(scene.key);
     const title=scene.title||scene.key;
-    const description=isGedi()?`<span class="scene-product">${escapeHtml(title)}</span>${escapeHtml(available?scene.tiles.join(' / ')+(isGediRaster()?" · 汇总至 "+scene.gedi.end.slice(0,10):""):scene.gedi?.unavailable_reason||"无可用下载入口")}`:isRaw()?`<span class="scene-product">${escapeHtml(title)}</span>${available?escapeHtml(scene.tiles.join(' / ')+(scene.raw?.source_note?" · "+scene.raw.source_note:"")):(isS5p()||isSen3()||isL3()||isWorldCover()||isModis())?escapeHtml(scene.raw?.unavailable_reason||'无可用下载入口'):'无可用下载入口'}`:
+    const description=isZip()?`<span class="scene-product">${escapeHtml(title)}</span>${escapeHtml(available?`${scene.tiles.join(' / ')} · ZIP ${scene.raw.product_bytes?"约 "+sizeLabel(scene.raw.product_bytes):"大小待定"}`:scene.raw?.unavailable_reason||"无可用下载入口")}`:
+      isGedi()?`<span class="scene-product">${escapeHtml(title)}</span>${escapeHtml(available?scene.tiles.join(' / ')+(isGediRaster()?" · 汇总至 "+scene.gedi.end.slice(0,10):""):scene.gedi?.unavailable_reason||"无可用下载入口")}`:isRaw()?`<span class="scene-product">${escapeHtml(title)}</span>${available?escapeHtml(scene.tiles.join(' / ')+(scene.raw?.source_note?" · "+scene.raw.source_note:"")):(isS5p()||isSen3()||isL3()||isWorldCover()||isModis())?escapeHtml(scene.raw?.unavailable_reason||'无可用下载入口'):'无可用下载入口'}`:
       escapeHtml(scene.tiles.join(' / ')+(scene.native&&!available?' · '+(scene.native.unavailable_reason||'无可用 S3 入口'):''));
     return `<tr data-key="${escapeHtml(scene.key)}" class="${checked?"selected":""} ${available?"":"scene-unavailable"}"><td><input type="checkbox" aria-label="选择 ${escapeHtml(title)}" ${checked?"checked":""} ${available?"":'disabled data-unavailable="1"'}></td><td class="scene-datetime">${escapeHtml(scene.date)}<span>${escapeHtml(scene.time)}</span></td><td><span class="platform-tag">${escapeHtml(scene.platform)}</span></td><td title="${escapeHtml(title+(scene.tiles.length?" · "+scene.tiles.join(', '):""))}">${description}</td><td><span class="cloud-cell"><span class="cloud-bar"><i style="width:${Math.max(0,Math.min(100,cloud))}%"></i></span>${cloudLabel(scene.cloud_max,"—")}</span></td><td class="${coverage!=null&&coverage<95?"coverage-low":""}">${isGedi()?"导出后统计":coverage==null?"—":coverage+"%"}</td></tr>`;
   }).join("");
   if(state.query){
     const q=state.query, dates=q.start?`${q.start} — ${q.end}`:isDem()?"静态 DSM":"不限日期";
-    $("scenesSubtitle").textContent=isGedi()?`${gediProduct()?.title||q.collection} · ${dates} · ${isGediRaster()?"按完整汇总期重叠匹配":"导出时精确筛选足迹日期与边界"}`:isRaw()?`${isOfficial()||isS5p()||isSen3()?q.collection:profiles[state.profile][0]} · ${dates}${q.radar_mode?" · "+q.radar_mode:""}${isOpenOptical()?" · 云量 ≤ "+q.max_cloud+"%":isL3()?" · 日期与季度重叠":isWorldCover()?" · 日期与年度重叠":isModis()?" · 按标称日筛选":""} · 不裁剪`:
+    $("scenesSubtitle").textContent=isZip()?`${dates} (UTC) · 云量 ≤ ${q.max_cloud}% · 每行一个完整 ZIP，体积为目录估算`:
+      isGedi()?`${gediProduct()?.title||q.collection} · ${dates} · ${isGediRaster()?"按完整汇总期重叠匹配":"导出时精确筛选足迹日期与边界"}`:isRaw()?`${isOfficial()||isS5p()||isSen3()?q.collection:profiles[state.profile][0]} · ${dates}${q.radar_mode?" · "+q.radar_mode:""}${isOpenOptical()?" · 云量 ≤ "+q.max_cloud+"%":isL3()?" · 日期与季度重叠":isWorldCover()?" · 日期与年度重叠":isModis()?" · 按标称日筛选":""} · 不裁剪`:
       isDem()?`${dates} · 可裁剪或下载整瓦片`:isRtc()?`${dates}${q.radar_mode?" · "+q.radar_mode:""} · 每景单独裁剪 · 线性 γ⁰`:
       `${dates} · 云量 ≤ ${q.max_cloud}% · ${$("imageLayout").value==="mosaic"?"候选为源产品，区域拼接输出一份影像":"逐产品时间序列"}`;
   }
@@ -695,7 +708,7 @@ function renderEstimate() {
   else if(!p){headline.textContent=`已选择 ${count} 项`;body.textContent=(isRtc()&&rtcPolarizations().issue)||"正在检查下载计划…";}
   else if(p.kind==="monthly"){
     headline.textContent=p.archive_only?`${p.output_count} 个月 · ${p.scene_count} 个完整 ZIP`:`${p.output_count} 个月 · 每月一份拼接影像 · ${p.scene_count} 个源产品`;
-    body.textContent=`${p.boundary_name} · 各月独立 · ${p.archive_only?`ZIP 体积${p.estimated_bytes?"估算约 "+sizeLabel(p.estimated_bytes):"下载时确定"}`:`未压缩约 ${sizeLabel(p.estimated_bytes)}`}${missingAccess().length?" · 请先连接 "+missingAccess().map(transportLabel).join(" / "):""}`;
+    body.textContent=`${p.boundary_name} · 预计下载 ${sourceTransferSize(p)}${p.archive_only?" · 仅保存 ZIP":` · 裁剪成果未压缩约 ${sizeLabel(p.estimated_bytes)}`}${missingAccess().length?" · 请先连接 "+missingAccess().map(transportLabel).join(" / "):""}`;
   }
   else if(p.kind==="batch"){
     const missing=missingAccess();
@@ -709,10 +722,10 @@ function renderEstimate() {
   }else if(p.kind==="original"){
     headline.textContent=p.archive_count?`${p.archive_count} 个完整 SAFE ZIP · 不裁剪`:p.sen3_complete?`${p.scene_count} 个完整 SEN3 · ${p.requests} 个文件`:`${p.requests} 个原始文件 · 不裁剪`;
     const missing=missingAccess();
-    body.textContent=`${p.transports.map(transportLabel).join(" + ")} · ${p.estimated_bytes?(p.size_estimated?"ZIP 体积估算约 ":"")+sizeLabel(p.estimated_bytes):"体积由服务确定"}${missing.length?" · 请先载入 "+missing.map(transportLabel).join(" + ")+" 凭据":""}`;
+    body.textContent=`${p.transports.map(transportLabel).join(" + ")} · ${isZip()?`预计下载 ${sourceTransferSize(p)}`:p.estimated_bytes?sizeLabel(p.estimated_bytes):"体积由服务确定"}${missing.length?" · 请先载入 "+missing.map(transportLabel).join(" + ")+" 凭据":""}`;
   }else if(p.kind==="monthly-scenes"&&isZip()){
     headline.textContent=`${p.source_count} 个完整 ZIP · 1 份本地拼接与研究区成果`;
-    body.textContent=`${p.resolution} 米 · 下载全部 ZIP 后在本地处理 · 输出及临时空间约 ${sizeLabel(p.staging_required_bytes)}${missingAccess().length?" · 请先连接 CDSE 账号":""}`;
+    body.textContent=`预计下载 ${sourceTransferSize(p)} · 本地建议预留约 ${sizeLabel(p.staging_required_bytes)}${missingAccess().length?" · 请先连接 CDSE 账号":""}`;
   }else if(p.kind==="mosaic"){
     headline.textContent=`${p.source_count} 个源产品 · ${p.dates.length} 个日期 · 1 份拼接影像`;
     body.textContent=`${p.resolution} 米 · 覆盖 ${p.coverage.coverage_percent.toFixed(2)}% · 未压缩约 ${sizeLabel(p.bytes_per_scene)} · ${p.transport==="cdse-s3"?`官方原件缓存约 ${sizeLabel(p.native_source_bytes)}${missingAccess().length?" · 需 S3 密钥":""}`:p.transport==="public"?"无需处理额度":`最多 ${p.requests} 次请求 / ${p.estimated_pu} PU`}`;
@@ -759,7 +772,7 @@ async function searchScenes() {
   if(drawHandler)drawHandler.disable();
   clearScenes();setBusy(true);showSearchProgress();
   try{const request={...Cities.request(),profile:state.profile,...criteria()};const result=await api(Monthly.enabled()?"monthly-search":Batch.enabled()?"batch-search":"search",Monthly.enabled()?Monthly.searchRequest():Batch.enabled()?Batch.searchRequest(request):request);state.jobId=result.job_id;$("cancelSearch").disabled=false;showTaskbar("影像检索","正在连接各月份的影像目录…",true);pollJob(result.job_id);}
-  catch(error){setBusy(false);$("taskbar").hidden=true;$("scenesLoading").hidden=true;$("scenesEmpty").hidden=false;toast(error.message,true);}
+  catch(error){setBusy(false);$("taskbar").hidden=true;$("scenesLoading").hidden=true;showSearchError(error.message);toast(error.message,true);}
 }
 function renderPlanFolder() {
   const field=$("planPreviewFolder");
@@ -785,11 +798,12 @@ function showDownloadPlan() {
   try{
     const p=state.plan;
     if(p.kind==="monthly"){
-      $("planDetails").innerHTML=Monthly.planHtml(p);$("planNote").textContent=p.archive_only?"通过与官网相同的整景入口，先下载全部已选月份的完整 SAFE ZIP。各月共享总并发上限，分别保存原件。校验产品身份、全部 ZIP 成员 CRC 与 SAFE 清单成员校验值，记录本地 SHA-256；保留全部原始波段和元数据。体积为目录成员估算，实际大小由下载服务确定。":isZip()?"先下载并校验全部已选月份的完整 SAFE ZIP，再逐月读取本地波段拼接整月影像，最后从已保存文件裁剪完整城市。ZIP、整月影像和城市成果分别保留。几何覆盖率不代表无云。":"先下载全部已选月份的整景，完成校验后逐月本地拼成整月影像，最后按完整边界裁剪。保留整景、整月中间影像及城市裁剪成果；配套图层保留实际采集时间和像元来源，根目录保存完整研究区 SHP。完整原始波段不等于完整 SAFE；Sentinel Hub 使用整景导出。几何覆盖率不代表无云。";
+      $("planDetails").innerHTML=Monthly.planHtml(p);$("planNote").textContent=p.archive_only?"每个产品只下载一个与官网同编号的完整 SAFE ZIP，不生成 GeoTIFF。下载量按目录产品大小估算，以实际接收字节为准；已验证的 ZIP 可复用。":isZip()?"先下载并校验全部已选 ZIP，再在本地拼接、裁剪。拼接影像、城市成果及临时文件占用本地空间，不计入联网下载量。只要官网原件时，请改选「保存完整 ZIP」。":"此方案的整景源文件不是官网的完整 ZIP。整月拼接、城市成果和临时文件都是本地磁盘占用，不是额外的联网下载。只要与官网相同的原件时，请选择「Sentinel-2 L2A · 官方完整 ZIP」并仅保存 ZIP。";
       renderPlanFolder();if(!$("downloadDialog").open)$("downloadDialog").showModal();return;
     }
     if(p.kind==="monthly-scenes"&&isZip()){
-      const rows=[["下载内容",`${p.source_count} 个官方完整 SAFE ZIP`],...zipPlanItems(p.options),["下载后处理","全部 ZIP 校验完成后，本地完整拼接，再裁剪研究区"],["裁剪网格",`${p.width.toLocaleString()} × ${p.height.toLocaleString()} · ${p.resolution} 米`],["输出内容",p.options.label],["坐标系",p.crs_label],["完整拼接中间影像",sizeLabel(p.whole_mosaic_bytes)],["输出及临时空间",`估算至少 ${sizeLabel(p.staging_required_bytes)}`]];
+      const rows=[["下载内容",`${p.source_count} 个官方完整 SAFE ZIP`],["预计联网下载量",sourceTransferSize(p)],...zipPlanItems(p.options),["下载后处理","全部 ZIP 校验完成后，本地完整拼接，再裁剪研究区"],["裁剪网格",`${p.width.toLocaleString()} × ${p.height.toLocaleString()} · ${p.resolution} 米`],["输出内容",p.options.label],["坐标系",p.crs_label],["本地拼接中间影像",`${sizeLabel(p.whole_mosaic_bytes)}（未压缩）`],["本地裁剪成果",`${sizeLabel(p.bytes_per_scene)}（未压缩）`],["本地建议预留",`约 ${sizeLabel(p.staging_required_bytes)}（含 ZIP、成果和临时空间）`]];
+      if(p.storage_mode==="compact")rows.push(["中间文件","精简保存 · 完整光谱仅存一份，最终研究包保留备份"]);
       $("planDetails").innerHTML=rows.map(([name,value])=>`<div class="plan-item"><span>${escapeHtml(name)}</span><strong>${escapeHtml(value)}</strong></div>`).join("")+`<div class="plan-item wide"><span>保存位置</span><strong id="planPreviewFolder" class="plan-path"></strong></div>`;
       $("planNote").textContent="先完成所有已选产品的官方完整 ZIP 下载和校验，再只读取本地文件拼接与裁剪。保留原始 ZIP、完整拼接影像和研究区成果；下载阶段显示文件字节和速度，本地处理分别显示进度。";
       renderPlanFolder();if(!$("downloadDialog").open)$("downloadDialog").showModal();return;
@@ -801,17 +815,17 @@ function showDownloadPlan() {
     }
     const raw=p.kind==="original", native=p.transport==="cdse-s3"&&p.kind==="mosaic", pub=p.kind==="public"||p.kind==="mosaic"&&p.transport==="public", gedi=p.kind==="gedi";
     const items=gedi?gediPlanItems(p):raw?[["产品类别",p.options.collection],["文件数量",`${p.requests} 个`],["下载范围","原产品范围，不按研究区裁剪"],
-      [isZip()?"完整 ZIP 体积估算":"目录提供的体积",p.estimated_bytes?(isZip()?"约 ":"")+sizeLabel(p.estimated_bytes):"下载时确定"],["通道",p.transports.map(transportLabel).join(" + ")],
+      [isZip()?"预计联网下载量":"目录提供的体积",isZip()?sourceTransferSize(p):p.estimated_bytes?sizeLabel(p.estimated_bytes):"下载时确定"],["通道",p.transports.map(transportLabel).join(" + ")],
       ["文件形式",p.options.mode==="original"?(isDem()?"完整 DSM GeoTIFF":isModis()?"原始 HDF4":isZip()||isSlc()?"完整原始 SAFE ZIP":"官方整包或单主文件"):p.options.mode==="metadata"?"目录元数据":"目录所列原始资产"]]:
       [["影像数量",`${p.scene_count} 景`],["输出网格",`${p.width.toLocaleString()} × ${p.height.toLocaleString()} 像元`],["像元大小",`${p.resolution} 米`],["输出内容",p.options.label],["坐标系",`${p.crs_label} · EPSG:${p.epsg}`],["预计文件体积",`${sizeLabel(p.bytes_per_scene*p.scene_count)}（未压缩）`],
        [native?"官方原件缓存":pub?"需读取的公开源":"预计请求数量",native?`${p.source_objects} 个原件 · 约 ${sizeLabel(p.native_source_bytes)}${p.native_size_unknown?"，部分体积下载时确定":""}`:pub?`${p.source_objects} 个源文件`:`最多 ${p.requests} 次 · 每景 ${p.tiles_per_scene} 区块`],["处理额度",pub||native?"无需 Sentinel Hub 额度":`约 ${p.estimated_pu} PU`]];
     if(isZip())items.push(...zipPlanItems(p.options));
-    items.push(["下载队列",isZip()?"按所选并发下载；每个产品单独校验，已完成 ZIP 保留":isProcess()?"先收齐并校验所需源区块，再本地组装影像":"按产品依次处理 · 完整性校验后继续"],["保存格式","保留来源原始文件；区域分析输出 GeoTIFF 及配套记录"]);
+    items.push(["下载队列",isZip()?"按所选并发下载；每个产品单独校验，已完成 ZIP 保留":isProcess()?"先收齐并校验所需源区块，再本地组装影像":"按产品依次处理 · 完整性校验后继续"],["保存格式",isZip()?"仅保存完整 ZIP，不生成 GeoTIFF":"保留来源原始文件；区域分析输出 GeoTIFF 及配套记录"]);
     const rows=items.map(([name,value])=>`<div class="plan-item"><span>${escapeHtml(name)}</span><strong>${escapeHtml(value)}</strong></div>`).join("");
     const mosaicRows=p.kind==="mosaic"?[["拼接产品",`${p.source_count} 个区块 / 1 份区域输出`],["选中采集日期（UTC）",p.dates.join(" / ")],["产品边界覆盖",`${p.coverage.coverage_percent.toFixed(2)}% · 未覆盖 ${p.coverage.uncovered_percent.toFixed(2)}%`],["交叠优先级",p.coverage.priority_label]].map(([name,value])=>`<div class="plan-item"><span>${escapeHtml(name)}</span><strong>${escapeHtml(value)}</strong></div>`).join(""):"";
     const files=raw||gedi? p.targets.map(t=>t.name).slice(0,6).join(" / ")+(p.targets.length>6?`（另 ${p.targets.length-6} 项）`:"") :p.options.output_bands.join(" / ");
     $("planDetails").innerHTML=mosaicRows+rows+`<div class="plan-item wide"><span>${raw||gedi?"原始文件/产品":"波段顺序"}</span><strong class="band-list">${escapeHtml(files)}</strong></div><div class="plan-item wide"><span>保存位置</span><strong id="planPreviewFolder" class="plan-path"></strong></div>`;
-    $("planNote").textContent=isZip()?"与官网采用相同产品编号和整景下载入口，保存同名完整 SAFE ZIP。校验产品身份、全部 ZIP 成员 CRC 与 SAFE 清单成员校验值，记录本地 SHA-256。ZIP 的实际字节数由下载服务确定；默认保存全部原始波段及元数据。":native?"所选原始波段、SCL 和 XML 完整下载后核对源摘要及 SAFE 清单，再生成一份研究区拼接。官方原件缓存可复用；这些选定原件不是完整 SAFE 产品。实际日期见逐像元来源图。":gedi?(p.options.mode==="original"?"下载精确产品版本的原始文件。有 NASA 目录校验值时进行核对；所有文件记录本地 SHA-256。缺少目录校验值的原始文件另做完整解码检查。研究区只用于检索。":p.data_kind==="raster"?"保留原始约 1 km 栅格，按研究区裁剪并最近邻对齐。日期匹配整个汇总期，无法拆分为某一天的观测。":
+    $("planNote").textContent=isZip()?"与官网采用相同产品编号和整景下载入口，保存同名完整 SAFE ZIP。校验产品身份、全部 ZIP 成员 CRC 与 SAFE 清单成员校验值，记录本地 SHA-256。预计联网下载量按官方目录大小估算，实际字节数由下载服务确定；保留全部原始波段及元数据，不生成 GeoTIFF。":native?"所选原始波段、SCL 和 XML 完整下载后核对源摘要及 SAFE 清单，再生成一份研究区拼接。官方原件缓存可复用；这些选定原件不是完整 SAFE 产品。实际日期见逐像元来源图。":gedi?(p.options.mode==="original"?"下载精确产品版本的原始文件。有 NASA 目录校验值时进行核对；所有文件记录本地 SHA-256。缺少目录校验值的原始文件另做完整解码检查。研究区只用于检索。":p.data_kind==="raster"?"保留原始约 1 km 栅格，按研究区裁剪并最近邻对齐。日期匹配整个汇总期，无法拆分为某一天的观测。":
       "只导出研究区与 UTC 日期内通过所选条件的足迹。约 25 米离散观测按足迹中心入格，无观测处为 NoData，不插值。参数均值和观测数量分别保存；标准误及区间均值不能当作合并不确定性。高程默认是椭球高，RH 是相对高度。"):
       isSen3()?(p.sen3_complete?"不裁剪。仅当清单和所有原始成员验证通过，才发布完整 .SEN3 目录。":"不裁剪。选中的原始成员会保留文件名，存入单独目录；不是完整 .SEN3 产品。"):
       isSlc()?"只保存完整原始 ZIP。分段接收并固定对象版本，核对 ASF 全文件 MD5 和 SAFE 全部文件 CRC；逐一校验清单成员及复数 I/Q 测量。":
@@ -838,7 +852,7 @@ async function beginDownload() {
   finally{$("confirmDownload").disabled=false;}
 }
 function showSearchProgress(canCancel=false) {
-  $("scenesEmpty").hidden=true;$("scenesLoading").hidden=false;$("searchMessage").textContent=Batch.enabled()?"连接主数据及附带来源目录…":isGedi()?"连接 NASA CMR 目录…":"连接官方影像目录…";
+  $("scenesEmpty").hidden=true;$("scenesLoading").hidden=false;$("searchMessage").textContent=Batch.enabled()&&!Monthly.enabled()?"连接主数据及附带来源目录…":isZip()?"连接官方 ZIP 目录（免登录）…":isGedi()?"连接 NASA CMR 目录…":"连接官方影像目录…";
   $("cancelSearch").disabled=!canCancel;$("cancelSearch").textContent="取消检索";
   showTaskbar("影像检索","连接影像目录…",canCancel);
 }
@@ -934,7 +948,7 @@ async function pollJob(id,planVersion=state.planVersion) {
           if(job.result.monthly){Monthly.accept(job.result.monthly);toast(job.message+"，可切换月份调整产品选择。",job.result.monthly.groups.some(group=>group.error));}
           else{state.scenes=job.result.scenes;state.query=job.result.query;state.selected=firstSelection();if(job.result.batch)Batch.accept(job.result.batch);renderScenes();Spatial.autoSelect();if(job.result.batch)toast(job.message+"，请分别查看各来源结果。",job.result.batch.groups.some(g=>g.error));else if(state.scenes.length)toast(`找到 ${state.scenes.length} 个结果，可在地图和列表中按区块选择。`);}
         }
-        else{$("scenesEmpty").hidden=false;toast(job.error||job.message,job.status==="failed");}
+        else{if(job.status==="failed")showSearchError(job.error||job.message);else $("scenesEmpty").hidden=false;toast(job.error||job.message,job.status==="failed");}
       }else{
         $("closeJobPanel").hidden=false;$("cancelJob").hidden=true;
         $("jobStatus").className="job-status "+(job.status==="failed"?"failed":job.status==="partial"?"partial":job.status==="cancelled"?"cancelled":"");
@@ -975,6 +989,7 @@ function bindEvents() {
   $("zipProcessing").addEventListener("change",()=>{renderProfile();renderScenes();schedulePlan();});
   $("zipWorkers").addEventListener("change",()=>{schedulePlan();});
   $("zipEngine").addEventListener("change",()=>{renderZipEngine();schedulePlan();});
+  $("storageMode").addEventListener("change",()=>schedulePlan());
   $("zipBrowser").addEventListener("click",()=>api("open-link",{name:"browser"}).catch(e=>toast(e.message,true)));
   $("zipQuotas").addEventListener("click",()=>api("open-link",{name:"quotas"}).catch(e=>toast(e.message,true)));
   let datesBeforeWorldCover;
@@ -1130,7 +1145,7 @@ async function initialize() {
   $("startDate").value=dateString(before);$("endDate").value=dateString(today);
   for(const id of ["startDate","endDate"]){$(id).min="2015-06-23";$(id).max=dateString(today);}
   try{configureMap();}catch(error){try{map?.remove();}catch{}map=null;aoiLayer=null;footprintLayer=null;MapView.notice("地图初始化失败，仍可按城市或导入 SHP 设置区域，并通过任务栏下载和取消。");}
-  bindEvents();Spatial.initialize();Accounts.initialize();Monthly.initialize();Cities.initialize();
+  bindEvents();SceneBrowser.initialize();Spatial.initialize();Accounts.initialize();Monthly.initialize();Cities.initialize();
   try{
     const data=await api("bootstrap");state.connected=data.connected;state.rawConnected=data.raw_connected;state.s3Connected=data.s3_connected;state.earthdataConnected=Boolean(data.earthdata_connected);state.gediCollections=data.gedi_collections||[];state.nativeDialogs=data.native_dialogs;state.edgeDownload=Boolean(data.edge_download);renderZipEngine();
     Batch.initialize(data.batch_sources||[]);
